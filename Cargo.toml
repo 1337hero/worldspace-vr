@@ -1,0 +1,30 @@
+[package]
+name = "worldspace-vr"
+version = "0.20260929.1"
+edition = "2024"
+
+[dependencies]
+glam = "0.30"
+image = { version = "0.25", default-features = false, features = ["png"] }
+rayon = "1"
+wgpu = "29.0.4"
+
+
+[lib]
+name = "worldspace"
+
+[lints.rust]
+future_incompatible = { level = "warn", priority = -1 }
+nonstandard_style = { level = "warn", priority = -1 }
+missing_debug_implementations = "warn"
+unsafe_op_in_unsafe_fn = "deny"
+unreachable_pub = "warn"
+
+[lints.clippy]
+dbg_macro = "warn"
+lossy_float_literal = "warn"
+mem_forget = "warn"
+mutex_atomic = "warn"
+rc_mutex = "warn"
+todo = "warn"
+unimplemented = "warn"
