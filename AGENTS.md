@@ -21,7 +21,7 @@
 
 ## Basis for these rules
 
-Adapted from the Rust review/best-practices skills and their references, with application and HIP constraints taking precedence over reusable-library advice:
+Adapted from the Rust review/best-practices skills and their references:
 
 - [Rust API Guidelines](https://rust-lang.github.io/api-guidelines/)
 - [Rust Style Guide](https://doc.rust-lang.org/style-guide/)
