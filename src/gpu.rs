@@ -11,6 +11,8 @@ use std::future::Future;
 use std::sync::Arc;
 use std::task::{Context, Poll, Wake, Waker};
 
+use glam::{Quat, Vec3};
+
 use crate::cube::FACES;
 use crate::mips::Cubemap;
 use crate::sky::Look;
@@ -18,7 +20,8 @@ use crate::sky::Look;
 const SHADER: &str = include_str!("../shaders/sky.wgsl");
 const XR_SHADER: &str = include_str!("../shaders/xr.wgsl");
 
-pub(crate) const PARAMS_BYTES: usize = 5 * 16;
+pub(crate) const PARAMS_BYTES: usize = 10 * 16;
+const EYE_BYTES: usize = 96;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Frame {
@@ -82,45 +85,9 @@ impl Sky {
 	pub fn frame(&self, frame: Frame) -> Result<Vec<u8>, GpuError> {
 		let (width, height) = (frame.width.max(1), frame.height.max(1));
 		self.queue.write_buffer(&self.params, 0, &params_bytes(&self.look, frame));
-		let target = self.device.create_texture(&wgpu::TextureDescriptor {
-			label: Some("sky frame"),
-			size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
-			mip_level_count: 1,
-			sample_count: 1,
-			dimension: wgpu::TextureDimension::D2,
-			format: wgpu::TextureFormat::Rgba8UnormSrgb,
-			usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-			view_formats: &[],
-		});
-		let padded = (width * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
-		let readback = self.device.create_buffer(&wgpu::BufferDescriptor {
-			label: Some("sky readback"),
-			size: u64::from(padded) * u64::from(height),
-			usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-			mapped_at_creation: false,
-		});
-		let mut encoder =
-			self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("sky") });
-		self.draw(&mut encoder, &target_view(&target));
-		encoder.copy_texture_to_buffer(
-			wgpu::TexelCopyTextureInfo {
-				texture: &target,
-				mip_level: 0,
-				origin: wgpu::Origin3d::ZERO,
-				aspect: wgpu::TextureAspect::All,
-			},
-			wgpu::TexelCopyBufferInfo {
-				buffer: &readback,
-				layout: wgpu::TexelCopyBufferLayout {
-					offset: 0,
-					bytes_per_row: Some(padded),
-					rows_per_image: None,
-				},
-			},
-			wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
-		);
-		self.queue.submit(Some(encoder.finish()));
-		read_back(&self.device, &readback, padded, width, height)
+		render_to_pixels(&self.device, &self.queue, width, height, |encoder, target| {
+			self.draw(encoder, target);
+		})
 	}
 
 	fn draw(&self, encoder: &mut wgpu::CommandEncoder, view: &wgpu::TextureView) {
@@ -146,7 +113,96 @@ impl Sky {
 	}
 }
 
-/// The sky's shaders, both entry point pairs in one module.
+#[derive(Clone, Copy, Debug)]
+pub struct EyePose {
+	pub origin: Vec3,
+	pub facing: Quat,
+	pub tan: [f32; 4],
+	pub resolution: [u32; 2],
+}
+
+#[derive(Debug)]
+pub struct EyeSky {
+	queue: wgpu::Queue,
+	pipeline: wgpu::RenderPipeline,
+	cube: wgpu::BindGroup,
+	params: wgpu::Buffer,
+	look: Look,
+	uniforms: [wgpu::Buffer; 2],
+	groups: [wgpu::BindGroup; 2],
+}
+
+impl EyeSky {
+	pub fn new(
+		device: &wgpu::Device, queue: &wgpu::Queue, cubemap: &Cubemap, look: &Look,
+		target: wgpu::TextureFormat,
+	) -> EyeSky {
+		let texture = upload_cubemap(device, queue, cubemap);
+		let cube_view = view(&texture, wgpu::TextureViewDimension::Cube, "sky cube");
+		let sampler = sampler(device);
+		let layout = cube_layout(device);
+		let params = params_buffer(device);
+		let cube = cube_group(device, &layout, &cube_view, &sampler, &params);
+		let lens = lens_layout(device);
+		let pipeline = eye_pipeline(device, &layout, &lens, target);
+		let uniforms: [wgpu::Buffer; 2] = std::array::from_fn(|_| {
+			device.create_buffer(&wgpu::BufferDescriptor {
+				label: Some("xr eye"),
+				size: EYE_BYTES as u64,
+				usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+				mapped_at_creation: false,
+			})
+		});
+		let groups: [wgpu::BindGroup; 2] = std::array::from_fn(|slot| {
+			device.create_bind_group(&wgpu::BindGroupDescriptor {
+				label: Some("xr eye"),
+				layout: &lens,
+				entries: &[wgpu::BindGroupEntry { binding: 0, resource: uniforms[slot].as_entire_binding() }],
+			})
+		});
+		EyeSky { queue: queue.clone(), pipeline, cube, params, look: *look, uniforms, groups }
+	}
+
+	pub fn draw(
+		&self, encoder: &mut wgpu::CommandEncoder, target: &wgpu::TextureView, slot: usize,
+		pose: EyePose, time: f32,
+	) {
+		let frame = Frame { width: pose.resolution[0], height: pose.resolution[1], time };
+		self.queue.write_buffer(&self.params, 0, &params_bytes(&self.look, frame));
+		self.queue.write_buffer(&self.uniforms[slot], 0, &eye_bytes(pose));
+		let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+			label: Some("sky xr"),
+			color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+				view: target,
+				depth_slice: None,
+				resolve_target: None,
+				ops: wgpu::Operations {
+					load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+					store: wgpu::StoreOp::Store,
+				},
+			})],
+			depth_stencil_attachment: None,
+			timestamp_writes: None,
+			occlusion_query_set: None,
+			multiview_mask: None,
+		});
+		pass.set_pipeline(&self.pipeline);
+		pass.set_bind_group(0, &self.cube, &[]);
+		pass.set_bind_group(1, &self.groups[slot], &[]);
+		pass.draw(0..3, 0..1);
+	}
+}
+
+pub fn eye_frame(
+	cubemap: &Cubemap, look: &Look, pose: EyePose, time: f32,
+) -> Result<Vec<u8>, GpuError> {
+	let (device, queue) = open()?;
+	let sky = EyeSky::new(&device, &queue, cubemap, look, wgpu::TextureFormat::Rgba8UnormSrgb);
+	render_to_pixels(&device, &queue, pose.resolution[0], pose.resolution[1], |encoder, target| {
+		sky.draw(encoder, target, 0, pose, time);
+	})
+}
+
 pub(crate) fn module(device: &wgpu::Device) -> wgpu::ShaderModule {
 	device.create_shader_module(wgpu::ShaderModuleDescriptor {
 		label: Some("sky.wgsl"),
@@ -154,7 +210,6 @@ pub(crate) fn module(device: &wgpu::Device) -> wgpu::ShaderModule {
 	})
 }
 
-/// The layout of group 0: the cubemap, its sampler and the look's parameters.
 pub(crate) fn cube_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
 	device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
 		label: Some("sky bindings"),
@@ -201,6 +256,22 @@ pub(crate) fn cube_group(
 			wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(sampler) },
 			wgpu::BindGroupEntry { binding: 2, resource: params.as_entire_binding() },
 		],
+	})
+}
+
+fn lens_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
+	device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+		label: Some("xr eye"),
+		entries: &[wgpu::BindGroupLayoutEntry {
+			binding: 0,
+			visibility: wgpu::ShaderStages::FRAGMENT,
+			ty: wgpu::BindingType::Buffer {
+				ty: wgpu::BufferBindingType::Uniform,
+				has_dynamic_offset: false,
+				min_binding_size: None,
+			},
+			count: None,
+		}],
 	})
 }
 
@@ -330,6 +401,125 @@ fn pipeline(device: &wgpu::Device, layout: &wgpu::BindGroupLayout) -> wgpu::Rend
 	})
 }
 
+fn eye_pipeline(
+	device: &wgpu::Device, cube: &wgpu::BindGroupLayout, lens: &wgpu::BindGroupLayout,
+	target: wgpu::TextureFormat,
+) -> wgpu::RenderPipeline {
+	let module = module(device);
+	let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+		label: Some("sky xr"),
+		bind_group_layouts: &[Some(cube), Some(lens)],
+		immediate_size: 0,
+	});
+	device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+		label: Some("sky xr"),
+		layout: Some(&layout),
+		vertex: wgpu::VertexState {
+			module: &module,
+			entry_point: Some("xr_vertex"),
+			compilation_options: wgpu::PipelineCompilationOptions::default(),
+			buffers: &[],
+		},
+		primitive: wgpu::PrimitiveState::default(),
+		depth_stencil: None,
+		multisample: wgpu::MultisampleState { count: 1, mask: !0, alpha_to_coverage_enabled: false },
+		fragment: Some(wgpu::FragmentState {
+			module: &module,
+			entry_point: Some("xr_fragment"),
+			compilation_options: wgpu::PipelineCompilationOptions::default(),
+			targets: &[Some(wgpu::ColorTargetState {
+				format: target,
+				blend: None,
+				write_mask: wgpu::ColorWrites::ALL,
+			})],
+		}),
+		multiview_mask: None,
+		cache: None,
+	})
+}
+
+fn render_to_pixels(
+	device: &wgpu::Device, queue: &wgpu::Queue, width: u32, height: u32,
+	draw: impl FnOnce(&mut wgpu::CommandEncoder, &wgpu::TextureView),
+) -> Result<Vec<u8>, GpuError> {
+	let target = device.create_texture(&wgpu::TextureDescriptor {
+		label: Some("sky frame"),
+		size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+		mip_level_count: 1,
+		sample_count: 1,
+		dimension: wgpu::TextureDimension::D2,
+		format: wgpu::TextureFormat::Rgba8UnormSrgb,
+		usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+		view_formats: &[],
+	});
+	let padded = (width * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+	let readback = device.create_buffer(&wgpu::BufferDescriptor {
+		label: Some("sky readback"),
+		size: u64::from(padded) * u64::from(height),
+		usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+		mapped_at_creation: false,
+	});
+	let mut encoder =
+		device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("sky") });
+	draw(&mut encoder, &target_view(&target));
+	encoder.copy_texture_to_buffer(
+		wgpu::TexelCopyTextureInfo {
+			texture: &target,
+			mip_level: 0,
+			origin: wgpu::Origin3d::ZERO,
+			aspect: wgpu::TextureAspect::All,
+		},
+		wgpu::TexelCopyBufferInfo {
+			buffer: &readback,
+			layout: wgpu::TexelCopyBufferLayout {
+				offset: 0,
+				bytes_per_row: Some(padded),
+				rows_per_image: None,
+			},
+		},
+		wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+	);
+	queue.submit(Some(encoder.finish()));
+	read_back(device, &readback, padded, width, height)
+}
+
+fn eye_bytes(pose: EyePose) -> [u8; EYE_BYTES] {
+	let right = pose.facing * Vec3::X;
+	let up = pose.facing * Vec3::Y;
+	let back = pose.facing * Vec3::Z;
+	let values: [f32; 24] = [
+		right.x,
+		right.y,
+		right.z,
+		0.0,
+		up.x,
+		up.y,
+		up.z,
+		0.0,
+		back.x,
+		back.y,
+		back.z,
+		0.0,
+		pose.tan[0],
+		pose.tan[1],
+		pose.tan[2],
+		pose.tan[3],
+		pose.origin.x,
+		pose.origin.y,
+		pose.origin.z,
+		1.0,
+		pose.resolution[0] as f32,
+		pose.resolution[1] as f32,
+		0.0,
+		0.0,
+	];
+	let mut bytes = [0_u8; EYE_BYTES];
+	for (at, value) in bytes.chunks_exact_mut(4).zip(values) {
+		at.copy_from_slice(&value.to_le_bytes());
+	}
+	bytes
+}
+
 fn read_back(
 	device: &wgpu::Device, buffer: &wgpu::Buffer, padded: u32, width: u32, height: u32,
 ) -> Result<Vec<u8>, GpuError> {
@@ -364,12 +554,18 @@ fn expand(rgb: &[u8]) -> Vec<u8> {
 }
 
 pub(crate) fn params_bytes(look: &Look, frame: Frame) -> [u8; PARAMS_BYTES] {
-	let params: [[f32; 4]; 5] = [
+	let light = crate::sky::ambient(look);
+	let params: [[f32; 4]; 10] = [
 		[frame.width as f32, frame.height as f32, frame.time, 0.0],
 		[look.aurora_band, look.aurora_rise, look.aurora_fall, look.aurora_intensity],
 		[look.aurora_hue_span, look.ray_cells, look.ray_fine, look.ray_fine_gain],
 		[look.aurora_low.x, look.aurora_low.y, look.aurora_low.z, 0.0],
 		[look.aurora_high.x, look.aurora_high.y, look.aurora_high.z, 0.0],
+		[look.lake_f0, look.lake_mirror, look.mist, look.mist_fall],
+		[look.lake.x, look.lake.y, look.lake.z, look.snow],
+		[look.snow_colour.x, look.snow_colour.y, look.snow_colour.z, 0.0],
+		[look.horizon.x, look.horizon.y, look.horizon.z, 0.0],
+		[light.x, light.y, light.z, 0.0],
 	];
 	let mut bytes = [0_u8; PARAMS_BYTES];
 	for (chunk, values) in bytes.chunks_exact_mut(16).zip(params) {
@@ -403,6 +599,65 @@ fn block_on<F: Future>(future: F) -> F::Output {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn a_forward_facing_eye_has_world_axes() {
+		let pose = EyePose {
+			origin: Vec3::new(0.0, 1.7, 0.0),
+			facing: Quat::IDENTITY,
+			tan: [-0.1_f32.tan(), 0.1_f32.tan(), (-0.1_f32).tan(), 0.1_f32.tan()],
+			resolution: [100, 50],
+		};
+		let bytes = eye_bytes(pose);
+		let read = |at: usize| f32::from_le_bytes(bytes[at..at + 4].try_into().expect("4 bytes"));
+		assert_eq!([read(0), read(4), read(8)], [1.0, 0.0, 0.0], "+x is right");
+		assert_eq!([read(16), read(20), read(24)], [0.0, 1.0, 0.0], "+y is up");
+		assert_eq!([read(32), read(36), read(40)], [0.0, 0.0, 1.0], "+z is back");
+		assert!((read(52) - 0.1_f32.tan()).abs() < 1e-6, "right tangent");
+		assert!((read(56) - (-0.1_f32).tan()).abs() < 1e-6, "down tangent");
+		assert_eq!([read(64), read(68), read(72)], [0.0, 1.7, 0.0], "where the eye stands");
+		assert_eq!([read(80), read(84)], [100.0, 50.0], "resolution");
+	}
+
+	#[test]
+	fn a_quarter_turned_eye_faces_its_left() {
+		let pose = EyePose {
+			origin: Vec3::ZERO,
+			facing: Quat::from_rotation_y(std::f32::consts::FRAC_PI_2),
+			tan: [-0.1, 0.1, -0.1, 0.1],
+			resolution: [1, 1],
+		};
+		let bytes = eye_bytes(pose);
+		let read = |at: usize| f32::from_le_bytes(bytes[at..at + 4].try_into().expect("4 bytes"));
+		assert!(read(0).abs() < 1e-6, "right x");
+		assert!((read(8) - -1.0).abs() < 1e-6, "back x: the eye looks down -x");
+	}
+
+	#[test]
+	fn standing_a_step_apart_moves_the_ice_and_not_the_sky() {
+		let size = 16;
+		let faces: [Vec<u8>; FACES] =
+			std::array::from_fn(|face| crate::render::face_pixels(&Look::ORIGINAL, face, size));
+		let cubemap = crate::mips::read(&crate::mips::cubemap(&faces, size)).expect("round trip");
+		let pose = |origin| EyePose {
+			origin,
+			facing: Quat::IDENTITY,
+			tan: [-1.05, 1.05, -1.05, 1.05],
+			resolution: [64, 64],
+		};
+		let look = Look::ORIGINAL;
+		let Ok(here) = eye_frame(&cubemap, &look, pose(Vec3::new(0.0, 1.7, 0.0)), 0.0) else {
+			return;
+		};
+		let there = eye_frame(&cubemap, &look, pose(Vec3::new(1.0, 1.7, 0.0)), 0.0).expect("a step");
+		let row = 64 * 4;
+		assert_eq!(&here[..row * 8], &there[..row * 8], "the sky moved with the head");
+		assert_ne!(
+			&here[here.len() - row * 16..],
+			&there[there.len() - row * 16..],
+			"the ice underfoot did not move"
+		);
+	}
 
 	#[test]
 	fn a_flat_cubemap_comes_back_flat() {

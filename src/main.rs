@@ -9,6 +9,8 @@ use std::process::ExitCode;
 
 use image::ExtendedColorType;
 
+use glam::{Quat, Vec3};
+
 use worldspace::cube;
 use worldspace::gpu;
 use worldspace::looks;
@@ -18,12 +20,16 @@ use worldspace::sky::Look;
 use worldspace::xr;
 
 const DEFAULT_SIZE: u32 = 1280;
+const EYE_HEIGHT: f32 = 1.7;
+const EYE_TAN: f32 = 1.05;
 
 struct Options {
 	size: u32,
 	out: PathBuf,
 	look: Look,
 	gpu: Option<f32>,
+	eye: bool,
+	pitch: f32,
 	xr: bool,
 	seconds: Option<f32>,
 }
@@ -43,6 +49,9 @@ fn main() -> ExitCode {
 	if let Err(error) = std::fs::create_dir_all(&options.out) {
 		eprintln!("{}: {error}", options.out.display());
 		return ExitCode::FAILURE;
+	}
+	if options.eye {
+		return eye_frame(&options);
 	}
 	if options.xr {
 		return xr_frame(&options);
@@ -95,6 +104,38 @@ fn read_cubemap(options: &Options) -> Result<mips::Cubemap, String> {
 		.and_then(|bytes| {
 			mips::read(&bytes).map_err(|error| format!("{}: {error} (bake it again)", asset.display()))
 		})
+}
+
+fn eye_frame(options: &Options) -> ExitCode {
+	let cubemap = match read_cubemap(options) {
+		Ok(cubemap) => cubemap,
+		Err(message) => {
+			eprintln!("{message}");
+			return ExitCode::FAILURE;
+		}
+	};
+	let pose = gpu::EyePose {
+		origin: Vec3::new(0.0, EYE_HEIGHT, 0.0),
+		facing: Quat::from_rotation_x(options.pitch.to_radians()),
+		tan: [-EYE_TAN, EYE_TAN, -EYE_TAN, EYE_TAN],
+		resolution: [1024, 1136],
+	};
+	match gpu::eye_frame(&cubemap, &options.look, pose, 0.0) {
+		Ok(pixels) => {
+			let path = options.out.join("eye.png");
+			let [width, height] = pose.resolution;
+			if let Err(error) = save(&pixels, width, height, ExtendedColorType::Rgba8, &path) {
+				eprintln!("{}: {error}", path.display());
+				return ExitCode::FAILURE;
+			}
+			println!("{}  one eye at {width}x{height}, {:.0} deg", path.display(), options.pitch);
+			ExitCode::SUCCESS
+		}
+		Err(error) => {
+			eprintln!("gpu: {error}");
+			ExitCode::FAILURE
+		}
+	}
 }
 
 fn xr_frame(options: &Options) -> ExitCode {
@@ -155,7 +196,8 @@ fn usage() -> String {
 		.join("\n                    ");
 	format!(
 		"usage: worldspace [--size N] [--out DIR] [--look NAME] [--set name=value]...
-                  [--gpu [--time SECONDS]] [--xr [--seconds SECONDS]]
+                  [--gpu [--time SECONDS]] [--eye [--pitch DEG]]
+                  [--xr [--seconds SECONDS]]
 
   --size  cube face edge in pixels (default {DEFAULT_SIZE}, the original's kSkySize)
   --out   where the files go, and where --gpu reads sky.bin (default ./out)
@@ -165,6 +207,8 @@ fn usage() -> String {
           settings: {settings}
   --gpu   draw one equirect frame on the GPU from sky.bin, to gpu.png
   --time  seconds of aurora drift for --gpu (default 0), implies --gpu
+  --eye   draw one eye's view from standing height to eye.png (time 0)
+  --pitch how far below the horizon --eye looks, in degrees (default -25)
   --xr    stand in the worldspace in the headset, over OpenXR
   --seconds  stop --xr after this many seconds (default: until the runtime ends it)",
 		looks::PRESETS.join(", "),
@@ -177,6 +221,8 @@ fn options() -> Result<Option<Options>, String> {
 		out: PathBuf::from("out"),
 		look: Look::ORIGINAL,
 		gpu: None,
+		eye: false,
+		pitch: -25.0,
 		xr: false,
 		seconds: None,
 	};
@@ -210,6 +256,16 @@ fn options() -> Result<Option<Options>, String> {
 					.filter(|seconds: &f32| seconds.is_finite())
 					.ok_or_else(|| format!("--time {value}: not seconds"))?;
 				options.gpu = Some(seconds);
+			}
+			"--eye" => options.eye = true,
+			"--pitch" => {
+				let value = args.next().ok_or("--pitch needs degrees")?;
+				let degrees: f32 = value
+					.parse()
+					.ok()
+					.filter(|degrees: &f32| degrees.is_finite())
+					.ok_or_else(|| format!("--pitch {value}: not degrees"))?;
+				options.pitch = degrees;
 			}
 			"--xr" => options.xr = true,
 			"--seconds" => {

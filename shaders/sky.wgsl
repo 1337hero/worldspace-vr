@@ -8,13 +8,17 @@ struct Params {
     rays: vec4<f32>,
     low: vec4<f32>,
     high: vec4<f32>,
+    surface: vec4<f32>,
+    ground: vec4<f32>,
+    snow: vec4<f32>,
+    horizon: vec4<f32>,
+    ambient: vec4<f32>,
 }
 
 @group(0) @binding(0) var sky_map: texture_cube<f32>;
 @group(0) @binding(1) var sky_sampler: sampler;
 @group(0) @binding(2) var<uniform> params: Params;
 
-// lowbias32 (Chris Wellons' hash-prospector, public domain).
 fn mix_bits(x: u32) -> u32 {
     var v = x;
     v ^= v >> 16u;
@@ -61,8 +65,6 @@ struct Raster {
     @builtin(position) position: vec4<f32>,
 }
 
-// The whole sky as a function of a view direction, so the equirect preview and
-// the VR entry points share one source of truth.
 fn sky_color(dir: vec3<f32>, lon: f32, lat: f32, time: f32) -> vec3<f32> {
     let around = vec2<f32>(cos(lon), sin(lon));
     var color = textureSample(sky_map, sky_sampler, dir).rgb;

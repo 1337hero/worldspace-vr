@@ -11,6 +11,7 @@ use std::f32::consts::PI;
 use glam::{Vec2, Vec3};
 
 const NOISE_SEED: u32 = 305;
+const AMBIENT_LAT: f32 = 0.4;
 const AROUND: i32 = 251;
 const RIDGE_BASE: f32 = 0.006;
 const NEAR_BASE: f32 = 0.003;
@@ -254,6 +255,15 @@ fn landscape(look: &Look, lon: f32, lat: f32, w: f32) -> Vec3 {
 	};
 	let color = color.mix(far, c.x);
 	color.mix(near, c.y)
+}
+
+#[must_use]
+pub fn ambient(look: &Look) -> Vec3 {
+	let mut sum = Vec3::ZERO;
+	for at in 0..4 {
+		sum += sky(look, at as f32 * std::f32::consts::FRAC_PI_2, AMBIENT_LAT);
+	}
+	sum / 4.0
 }
 
 #[must_use]

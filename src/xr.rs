@@ -1,10 +1,6 @@
-//! The Valve Index over OpenXR: stands the player in the worldspace and draws
-//! the sky once per eye.
-
 #![expect(
 	clippy::as_conversions,
-	clippy::cast_precision_loss,
-	reason = "swapchain extents and pixel sizes come from the headset as small positive integers; the shader takes them as f32"
+	reason = "swapchain images and extents are small non-negative counts the OpenXR structures hold as other numeric types"
 )]
 
 use std::fmt::{self, Display, Formatter};
@@ -21,12 +17,9 @@ use crate::sky::Look;
 
 mod vulkan;
 
-/// SteamVR's OpenXR runtime, under the user's home.
 const STEAMVR_RUNTIME: &str = ".local/share/Steam/steamapps/common/SteamVR/steamxr_linux64.json";
-/// The runtime never answered with an image in a second: it is gone.
 const IMAGE_TIMEOUT_NANOS: i64 = 1_000_000_000;
-/// right, up, back, frustum tangents, resolution: 20 floats, padded to 16 bytes.
-const EYE_UNIFORM_BYTES: usize = 80;
+const STANDING_EYE: Vec3 = Vec3::new(0.0, 1.7, 0.0);
 
 #[derive(Debug)]
 pub enum Error {
@@ -59,7 +52,6 @@ fn failed(what: &str, code: xr::sys::Result) -> Error {
 	Error::OpenXr(format!("{what}: {code:?}"))
 }
 
-/// SteamVR's OpenXR runtime, unless the environment or system already picked one.
 fn default_runtime() -> Option<PathBuf> {
 	let home = PathBuf::from(std::env::var_os("HOME")?);
 	let config =
@@ -72,9 +64,6 @@ fn default_runtime() -> Option<PathBuf> {
 	(!chosen && steamvr.exists()).then_some(steamvr)
 }
 
-/// The swapchain formats SteamVR may offer, best first. sRGB 8-bit keeps the
-/// shader's linear colour landing in the encoding the compositor expects, and
-/// is what the offline renderer bakes to.
 const FORMATS: [(ash::vk::Format, wgpu::TextureFormat); 6] = [
 	(ash::vk::Format::B8G8R8A8_SRGB, wgpu::TextureFormat::Bgra8UnormSrgb),
 	(ash::vk::Format::R8G8B8A8_SRGB, wgpu::TextureFormat::Rgba8UnormSrgb),
@@ -98,40 +87,27 @@ fn choose_format(offered: &[u32]) -> Result<Colour, Error> {
 		.ok_or_else(|| Error::OpenXr(format!("no usable swapchain format in {offered:?}")))
 }
 
-/// One eye's swapchain and the uniform that says where it looks.
 struct Eye {
 	swapchain: xr::Swapchain<xr::Vulkan>,
 	images: Vec<wgpu::TextureView>,
 	size: [u32; 2],
 	facing: Quat,
-	uniform: wgpu::Buffer,
-	group: wgpu::BindGroup,
+	place: Vec3,
 }
 
-/// Yields the player's view of the worldspace, one swapchain per eye.
 struct Stage {
-	// Swapchains die before the session they belong to, and the session before
-	// the Vulkan device underneath it.
 	eyes: [Eye; 2],
 	space: xr::Space,
 	session: xr::Session<xr::Vulkan>,
 	device: wgpu::Device,
 	queue: wgpu::Queue,
-	pipeline: wgpu::RenderPipeline,
-	cube: wgpu::BindGroup,
-	params: wgpu::Buffer,
-	look: Look,
+	sky: gpu::EyeSky,
 }
 
-/// Stands the player in the worldspace until the runtime ends the session, or
-/// for `seconds` if given.
 pub fn run(cubemap: &Cubemap, look: &Look, seconds: Option<f32>) -> Result<(), Error> {
 	if let Some(runtime) = default_runtime() {
-		// SAFETY: nothing else runs in this process yet.
 		unsafe { std::env::set_var("XR_RUNTIME_JSON", runtime) };
 	}
-	// SAFETY: the loader is a shared library the OpenXR specification describes;
-	// nothing else in this process loads Vulkan or OpenXR before it.
 	let entry = unsafe { xr::Entry::load() }.map_err(|error| Error::Loader(error.to_string()))?;
 	let mut wanted = xr::ExtensionSet::default();
 	wanted.khr_vulkan_enable = true;
@@ -161,8 +137,6 @@ pub fn run(cubemap: &Cubemap, look: &Look, seconds: Option<f32>) -> Result<(), E
 		)));
 	};
 	let opened = vulkan::open(&instance, system)?;
-	// SAFETY: the instance carries khr_vulkan_enable, and `opened.session` holds
-	// the Vulkan handles of the device wgpu renders on.
 	let (session, mut waiter, mut stream) =
 		unsafe { instance.create_session::<xr::Vulkan>(system, &opened.session) }
 			.map_err(|code| failed("the runtime would not open a session", code))?;
@@ -216,30 +190,10 @@ impl Stage {
 		space: xr::Space, views: [&xr::ViewConfigurationView; 2], colour: Colour,
 	) -> Result<Stage, Error> {
 		let (device, queue) = (&opened.device, &opened.queue);
-		let cube = gpu::upload_cubemap(device, queue, cubemap);
-		let cube_view = gpu::view(&cube, wgpu::TextureViewDimension::Cube, "sky cube");
-		let sampler = gpu::sampler(device);
-		let layout = gpu::cube_layout(device);
-		let params = gpu::params_buffer(device);
-		let cube_group = gpu::cube_group(device, &layout, &cube_view, &sampler, &params);
-		let lens_layout = lens_layout(device);
-		let pipeline = pipeline(device, &layout, &lens_layout, colour.target);
+		let sky = gpu::EyeSky::new(device, queue, cubemap, look, colour.target);
 		let [left, right] = views;
-		let eyes = [
-			eye(device, &session, left, colour, &lens_layout)?,
-			eye(device, &session, right, colour, &lens_layout)?,
-		];
-		Ok(Stage {
-			eyes,
-			space,
-			session,
-			device: device.clone(),
-			queue: queue.clone(),
-			pipeline,
-			cube: cube_group,
-			params,
-			look: *look,
-		})
+		let eyes = [eye(device, &session, left, colour)?, eye(device, &session, right, colour)?];
+		Ok(Stage { eyes, space, session, device: device.clone(), queue: queue.clone(), sky })
 	}
 
 	fn frame(
@@ -273,7 +227,10 @@ impl Stage {
 					view.pose.orientation.w,
 				);
 			}
-			self.queue.write_buffer(&eye.uniform, 0, &eye_uniform(eye.facing, view.fov, eye.size));
+			if flags.contains(xr::ViewStateFlags::POSITION_VALID) {
+				let at = view.pose.position;
+				eye.place = Vec3::new(at.x, at.y, at.z);
+			}
 		}
 
 		let mut images = [0_u32; 2];
@@ -285,35 +242,21 @@ impl Stage {
 				.map_err(|code| failed("wait_image", code))?;
 		}
 
-		let [width, height] = self.eyes[0].size;
-		self.queue.write_buffer(
-			&self.params,
-			0,
-			&gpu::params_bytes(&self.look, gpu::Frame { width, height, time }),
-		);
 		let mut encoder =
 			self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("sky xr") });
-		for (eye, &index) in self.eyes.iter().zip(&images) {
-			let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-				label: Some("sky xr"),
-				color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-					view: &eye.images[index as usize],
-					depth_slice: None,
-					resolve_target: None,
-					ops: wgpu::Operations {
-						load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-						store: wgpu::StoreOp::Store,
-					},
-				})],
-				depth_stencil_attachment: None,
-				timestamp_writes: None,
-				occlusion_query_set: None,
-				multiview_mask: None,
-			});
-			pass.set_pipeline(&self.pipeline);
-			pass.set_bind_group(0, &self.cube, &[]);
-			pass.set_bind_group(1, &eye.group, &[]);
-			pass.draw(0..3, 0..1);
+		for (slot, (eye, view)) in self.eyes.iter().zip(located).enumerate() {
+			let pose = gpu::EyePose {
+				origin: eye.place,
+				facing: eye.facing,
+				tan: [
+					view.fov.angle_left.tan(),
+					view.fov.angle_right.tan(),
+					view.fov.angle_down.tan(),
+					view.fov.angle_up.tan(),
+				],
+				resolution: eye.size,
+			};
+			self.sky.draw(&mut encoder, &eye.images[images[slot] as usize], slot, pose, time);
 		}
 		self.queue.submit(Some(encoder.finish()));
 		self
@@ -348,7 +291,7 @@ impl Stage {
 
 fn eye(
 	device: &wgpu::Device, session: &xr::Session<xr::Vulkan>, view: &xr::ViewConfigurationView,
-	colour: Colour, lens_layout: &wgpu::BindGroupLayout,
+	colour: Colour,
 ) -> Result<Eye, Error> {
 	let size = [view.recommended_image_rect_width, view.recommended_image_rect_height];
 	let info = xr::SwapchainCreateInfo {
@@ -370,29 +313,14 @@ fn eye(
 		.iter()
 		.map(|texture| gpu::view(texture, wgpu::TextureViewDimension::D2, "xr eye"))
 		.collect();
-	let uniform = device.create_buffer(&wgpu::BufferDescriptor {
-		label: Some("xr eye"),
-		size: EYE_UNIFORM_BYTES as u64,
-		usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-		mapped_at_creation: false,
-	});
-	let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-		label: Some("xr eye"),
-		layout: lens_layout,
-		entries: &[wgpu::BindGroupEntry { binding: 0, resource: uniform.as_entire_binding() }],
-	});
-	Ok(Eye { swapchain, images, size, facing: Quat::IDENTITY, uniform, group })
+	Ok(Eye { swapchain, images, size, facing: Quat::IDENTITY, place: STANDING_EYE })
 }
 
-/// Wraps one of the runtime's VkImages as a wgpu texture. wgpu is told not to
-/// destroy it: the swapchain owns it.
 fn swapchain_texture(
 	device: &wgpu::Device, handle: u64, colour: Colour, size: [u32; 2],
 ) -> wgpu::Texture {
 	let [width, height] = size;
 	let extent = wgpu::Extent3d { width, height, depth_or_array_layers: 1 };
-	// SAFETY: the device is the Vulkan one `vulkan::open` built, so it has a hal
-	// handle; the runtime keeps the image alive until the swapchain is dropped.
 	let hal_texture = unsafe {
 		let hal = device.as_hal::<wgpu_hal::api::Vulkan>().expect("the XR device is always Vulkan");
 		hal.texture_from_raw(
@@ -412,7 +340,6 @@ fn swapchain_texture(
 			wgpu_hal::vulkan::TextureMemory::External,
 		)
 	};
-	// SAFETY: the hal texture wraps that same image with a matching description.
 	unsafe {
 		device.create_texture_from_hal::<wgpu_hal::api::Vulkan>(
 			hal_texture,
@@ -428,93 +355,6 @@ fn swapchain_texture(
 			},
 		)
 	}
-}
-
-fn lens_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
-	device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-		label: Some("xr eye"),
-		entries: &[wgpu::BindGroupLayoutEntry {
-			binding: 0,
-			visibility: wgpu::ShaderStages::FRAGMENT,
-			ty: wgpu::BindingType::Buffer {
-				ty: wgpu::BufferBindingType::Uniform,
-				has_dynamic_offset: false,
-				min_binding_size: None,
-			},
-			count: None,
-		}],
-	})
-}
-
-fn pipeline(
-	device: &wgpu::Device, cube: &wgpu::BindGroupLayout, lens: &wgpu::BindGroupLayout,
-	target: wgpu::TextureFormat,
-) -> wgpu::RenderPipeline {
-	let module = gpu::module(device);
-	let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-		label: Some("sky xr"),
-		bind_group_layouts: &[Some(cube), Some(lens)],
-		immediate_size: 0,
-	});
-	device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-		label: Some("sky xr"),
-		layout: Some(&layout),
-		vertex: wgpu::VertexState {
-			module: &module,
-			entry_point: Some("xr_vertex"),
-			compilation_options: wgpu::PipelineCompilationOptions::default(),
-			buffers: &[],
-		},
-		primitive: wgpu::PrimitiveState::default(),
-		depth_stencil: None,
-		multisample: wgpu::MultisampleState { count: 1, mask: !0, alpha_to_coverage_enabled: false },
-		fragment: Some(wgpu::FragmentState {
-			module: &module,
-			entry_point: Some("xr_fragment"),
-			compilation_options: wgpu::PipelineCompilationOptions::default(),
-			targets: &[Some(wgpu::ColorTargetState {
-				format: target,
-				blend: None,
-				write_mask: wgpu::ColorWrites::ALL,
-			})],
-		}),
-		multiview_mask: None,
-		cache: None,
-	})
-}
-
-/// The uniform a single eye's fragment shader reads.
-fn eye_uniform(facing: Quat, fov: xr::Fovf, size: [u32; 2]) -> [u8; EYE_UNIFORM_BYTES] {
-	let axes = facing * Vec3::X;
-	let up = facing * Vec3::Y;
-	let back = facing * Vec3::Z;
-	let values: [f32; 20] = [
-		axes.x,
-		axes.y,
-		axes.z,
-		0.0,
-		up.x,
-		up.y,
-		up.z,
-		0.0,
-		back.x,
-		back.y,
-		back.z,
-		0.0,
-		fov.angle_left.tan(),
-		fov.angle_right.tan(),
-		fov.angle_down.tan(),
-		fov.angle_up.tan(),
-		size[0] as f32,
-		size[1] as f32,
-		0.0,
-		0.0,
-	];
-	let mut bytes = [0_u8; EYE_UNIFORM_BYTES];
-	for (at, value) in bytes.chunks_exact_mut(4).zip(values) {
-		at.copy_from_slice(&value.to_le_bytes());
-	}
-	bytes
 }
 
 #[cfg(test)]
@@ -534,27 +374,5 @@ mod tests {
 	#[test]
 	fn a_runtime_offering_only_formats_we_cannot_draw_is_an_error() {
 		assert!(choose_format(&[999]).is_err());
-	}
-
-	#[test]
-	fn a_forward_facing_eye_has_world_axes() {
-		let fov = xr::Fovf { angle_left: -0.1, angle_right: 0.1, angle_up: 0.1, angle_down: -0.1 };
-		let bytes = eye_uniform(Quat::IDENTITY, fov, [100, 50]);
-		let read = |at: usize| f32::from_le_bytes(bytes[at..at + 4].try_into().expect("4 bytes"));
-		assert_eq!([read(0), read(4), read(8)], [1.0, 0.0, 0.0], "+x is right");
-		assert_eq!([read(16), read(20), read(24)], [0.0, 1.0, 0.0], "+y is up");
-		assert_eq!([read(32), read(36), read(40)], [0.0, 0.0, 1.0], "+z is back");
-		assert!((read(52) - 0.1_f32.tan()).abs() < 1e-6, "right tangent");
-		assert!((read(56) - (-0.1_f32).tan()).abs() < 1e-6, "down tangent");
-		assert_eq!([read(64), read(68)], [100.0, 50.0], "resolution");
-	}
-
-	#[test]
-	fn a_quarter_turned_eye_faces_its_left() {
-		let fov = xr::Fovf { angle_left: -0.1, angle_right: 0.1, angle_up: 0.1, angle_down: -0.1 };
-		let bytes = eye_uniform(Quat::from_rotation_y(std::f32::consts::FRAC_PI_2), fov, [1, 1]);
-		let read = |at: usize| f32::from_le_bytes(bytes[at..at + 4].try_into().expect("4 bytes"));
-		assert!((read(0) - 0.0).abs() < 1e-6, "right x");
-		assert!((read(8) - (-1.0)).abs() < 1e-6, "back x: the eye looks down -x");
 	}
 }
