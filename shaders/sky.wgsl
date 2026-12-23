@@ -61,20 +61,10 @@ struct Raster {
     @builtin(position) position: vec4<f32>,
 }
 
-@vertex
-fn vertex(@builtin(vertex_index) index: u32) -> Raster {
-    let corner = vec2<f32>(f32((index << 1u) & 2u), f32(index & 2u));
-    return Raster(vec4<f32>(corner * 2.0 - 1.0, 0.0, 1.0));
-}
-
-@fragment
-fn fragment(in: Raster) -> @location(0) vec4<f32> {
-    let size = params.frame.xy;
-    let time = params.frame.z;
-    let lon = (in.position.x / size.x - 0.5) * TAU;
-    let lat = (0.5 - in.position.y / size.y) * PI;
+// The whole sky as a function of a view direction, so the equirect preview and
+// the VR entry points share one source of truth.
+fn sky_color(dir: vec3<f32>, lon: f32, lat: f32, time: f32) -> vec3<f32> {
     let around = vec2<f32>(cos(lon), sin(lon));
-    let dir = vec3<f32>(cos(lat) * sin(lon), sin(lat), -cos(lat) * cos(lon));
     var color = textureSample(sky_map, sky_sampler, dir).rgb;
 
     let band = params.curve.x + 0.08 * sin(lon * 2.0 + 0.7 + time * 0.07)
@@ -93,5 +83,21 @@ fn fragment(in: Raster) -> @location(0) vec4<f32> {
         * (0.6 + 0.4 * fbm(around * 4.0 + vec2<f32>(5.0, 5.0 + time * 0.05)));
     let hue = mix(params.low.xyz, params.high.xyz, smoothstep(0.0, params.rays.x, above));
     color += hue * glow * params.curve.w * smoothstep(0.0, 0.12, lat);
-    return vec4<f32>(color, 1.0);
+    return color;
+}
+
+@vertex
+fn vertex(@builtin(vertex_index) index: u32) -> Raster {
+    let corner = vec2<f32>(f32((index << 1u) & 2u), f32(index & 2u));
+    return Raster(vec4<f32>(corner * 2.0 - 1.0, 0.0, 1.0));
+}
+
+@fragment
+fn fragment(in: Raster) -> @location(0) vec4<f32> {
+    let size = params.frame.xy;
+    let time = params.frame.z;
+    let lon = (in.position.x / size.x - 0.5) * TAU;
+    let lat = (0.5 - in.position.y / size.y) * PI;
+    let dir = vec3<f32>(cos(lat) * sin(lon), sin(lat), -cos(lat) * cos(lon));
+    return vec4<f32>(sky_color(dir, lon, lat, time), 1.0);
 }

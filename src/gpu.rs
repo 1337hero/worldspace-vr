@@ -16,8 +16,9 @@ use crate::mips::Cubemap;
 use crate::sky::Look;
 
 const SHADER: &str = include_str!("../shaders/sky.wgsl");
+const XR_SHADER: &str = include_str!("../shaders/xr.wgsl");
 
-const PARAMS_BYTES: usize = 5 * 16;
+pub(crate) const PARAMS_BYTES: usize = 5 * 16;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Frame {
@@ -32,6 +33,7 @@ pub enum GpuError {
 	NoAdapter,
 	Device(wgpu::RequestDeviceError),
 	Readback(String),
+	Poll(String),
 }
 
 impl Display for GpuError {
@@ -40,6 +42,7 @@ impl Display for GpuError {
 			GpuError::NoAdapter => f.write_str("no graphics adapter"),
 			GpuError::Device(error) => write!(f, "device would not start: {error}"),
 			GpuError::Readback(message) => write!(f, "readback failed: {message}"),
+			GpuError::Poll(message) => write!(f, "waiting for the device failed: {message}"),
 		}
 	}
 }
@@ -68,32 +71,10 @@ impl Sky {
 		let (device, queue) = open()?;
 		let texture = upload_cubemap(&device, &queue, cubemap);
 		let cube = view(&texture, wgpu::TextureViewDimension::Cube, "sky cube");
-		let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-			label: Some("sky sampler"),
-			address_mode_u: wgpu::AddressMode::ClampToEdge,
-			address_mode_v: wgpu::AddressMode::ClampToEdge,
-			address_mode_w: wgpu::AddressMode::ClampToEdge,
-			mag_filter: wgpu::FilterMode::Linear,
-			min_filter: wgpu::FilterMode::Linear,
-			mipmap_filter: wgpu::MipmapFilterMode::Linear,
-			..Default::default()
-		});
-		let layout = device.create_bind_group_layout(&bindings());
-		let params = device.create_buffer(&wgpu::BufferDescriptor {
-			label: Some("sky params"),
-			size: PARAMS_BYTES as u64,
-			usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-			mapped_at_creation: false,
-		});
-		let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-			label: Some("sky bindings"),
-			layout: &layout,
-			entries: &[
-				wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&cube) },
-				wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&sampler) },
-				wgpu::BindGroupEntry { binding: 2, resource: params.as_entire_binding() },
-			],
-		});
+		let sampler = sampler(&device);
+		let layout = cube_layout(&device);
+		let params = params_buffer(&device);
+		let bind_group = cube_group(&device, &layout, &cube, &sampler, &params);
 		let pipeline = pipeline(&device, &layout);
 		Ok(Sky { device, queue, pipeline, bind_group, params, look: *look })
 	}
@@ -165,6 +146,86 @@ impl Sky {
 	}
 }
 
+/// The sky's shaders, both entry point pairs in one module.
+pub(crate) fn module(device: &wgpu::Device) -> wgpu::ShaderModule {
+	device.create_shader_module(wgpu::ShaderModuleDescriptor {
+		label: Some("sky.wgsl"),
+		source: wgpu::ShaderSource::Wgsl(format!("{SHADER}\n{XR_SHADER}").into()),
+	})
+}
+
+/// The layout of group 0: the cubemap, its sampler and the look's parameters.
+pub(crate) fn cube_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
+	device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+		label: Some("sky bindings"),
+		entries: &[
+			wgpu::BindGroupLayoutEntry {
+				binding: 0,
+				visibility: wgpu::ShaderStages::FRAGMENT,
+				ty: wgpu::BindingType::Texture {
+					sample_type: wgpu::TextureSampleType::Float { filterable: true },
+					view_dimension: wgpu::TextureViewDimension::Cube,
+					multisampled: false,
+				},
+				count: None,
+			},
+			wgpu::BindGroupLayoutEntry {
+				binding: 1,
+				visibility: wgpu::ShaderStages::FRAGMENT,
+				ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+				count: None,
+			},
+			wgpu::BindGroupLayoutEntry {
+				binding: 2,
+				visibility: wgpu::ShaderStages::FRAGMENT,
+				ty: wgpu::BindingType::Buffer {
+					ty: wgpu::BufferBindingType::Uniform,
+					has_dynamic_offset: false,
+					min_binding_size: None,
+				},
+				count: None,
+			},
+		],
+	})
+}
+
+pub(crate) fn cube_group(
+	device: &wgpu::Device, layout: &wgpu::BindGroupLayout, cube: &wgpu::TextureView,
+	sampler: &wgpu::Sampler, params: &wgpu::Buffer,
+) -> wgpu::BindGroup {
+	device.create_bind_group(&wgpu::BindGroupDescriptor {
+		label: Some("sky bindings"),
+		layout,
+		entries: &[
+			wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(cube) },
+			wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(sampler) },
+			wgpu::BindGroupEntry { binding: 2, resource: params.as_entire_binding() },
+		],
+	})
+}
+
+pub(crate) fn sampler(device: &wgpu::Device) -> wgpu::Sampler {
+	device.create_sampler(&wgpu::SamplerDescriptor {
+		label: Some("sky sampler"),
+		address_mode_u: wgpu::AddressMode::ClampToEdge,
+		address_mode_v: wgpu::AddressMode::ClampToEdge,
+		address_mode_w: wgpu::AddressMode::ClampToEdge,
+		mag_filter: wgpu::FilterMode::Linear,
+		min_filter: wgpu::FilterMode::Linear,
+		mipmap_filter: wgpu::MipmapFilterMode::Linear,
+		..Default::default()
+	})
+}
+
+pub(crate) fn params_buffer(device: &wgpu::Device) -> wgpu::Buffer {
+	device.create_buffer(&wgpu::BufferDescriptor {
+		label: Some("sky params"),
+		size: PARAMS_BYTES as u64,
+		usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+		mapped_at_creation: false,
+	})
+}
+
 fn open() -> Result<(wgpu::Device, wgpu::Queue), GpuError> {
 	let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
 	let adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
@@ -178,7 +239,9 @@ fn open() -> Result<(wgpu::Device, wgpu::Queue), GpuError> {
 	.map_err(GpuError::Device)
 }
 
-fn upload_cubemap(device: &wgpu::Device, queue: &wgpu::Queue, cubemap: &Cubemap) -> wgpu::Texture {
+pub(crate) fn upload_cubemap(
+	device: &wgpu::Device, queue: &wgpu::Queue, cubemap: &Cubemap,
+) -> wgpu::Texture {
 	let size = cubemap.size;
 	let texture = device.create_texture(&wgpu::TextureDescriptor {
 		label: Some("sky cubemap"),
@@ -213,7 +276,7 @@ fn upload_cubemap(device: &wgpu::Device, queue: &wgpu::Queue, cubemap: &Cubemap)
 	texture
 }
 
-fn view(
+pub(crate) fn view(
 	texture: &wgpu::Texture, dimension: wgpu::TextureViewDimension, label: &str,
 ) -> wgpu::TextureView {
 	texture.create_view(&wgpu::TextureViewDescriptor {
@@ -233,45 +296,8 @@ fn target_view(texture: &wgpu::Texture) -> wgpu::TextureView {
 	view(texture, wgpu::TextureViewDimension::D2, "sky frame")
 }
 
-fn bindings() -> wgpu::BindGroupLayoutDescriptor<'static> {
-	wgpu::BindGroupLayoutDescriptor {
-		label: Some("sky bindings"),
-		entries: &[
-			wgpu::BindGroupLayoutEntry {
-				binding: 0,
-				visibility: wgpu::ShaderStages::FRAGMENT,
-				ty: wgpu::BindingType::Texture {
-					sample_type: wgpu::TextureSampleType::Float { filterable: true },
-					view_dimension: wgpu::TextureViewDimension::Cube,
-					multisampled: false,
-				},
-				count: None,
-			},
-			wgpu::BindGroupLayoutEntry {
-				binding: 1,
-				visibility: wgpu::ShaderStages::FRAGMENT,
-				ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-				count: None,
-			},
-			wgpu::BindGroupLayoutEntry {
-				binding: 2,
-				visibility: wgpu::ShaderStages::FRAGMENT,
-				ty: wgpu::BindingType::Buffer {
-					ty: wgpu::BufferBindingType::Uniform,
-					has_dynamic_offset: false,
-					min_binding_size: None,
-				},
-				count: None,
-			},
-		],
-	}
-}
-
 fn pipeline(device: &wgpu::Device, layout: &wgpu::BindGroupLayout) -> wgpu::RenderPipeline {
-	let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-		label: Some("sky.wgsl"),
-		source: wgpu::ShaderSource::Wgsl(SHADER.into()),
-	});
+	let module = module(device);
 	let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
 		label: Some("sky"),
 		bind_group_layouts: &[Some(layout)],
@@ -337,10 +363,10 @@ fn expand(rgb: &[u8]) -> Vec<u8> {
 	rgba
 }
 
-fn params_bytes(look: &Look, frame: Frame) -> [u8; PARAMS_BYTES] {
+pub(crate) fn params_bytes(look: &Look, frame: Frame) -> [u8; PARAMS_BYTES] {
 	let params: [[f32; 4]; 5] = [
 		[frame.width as f32, frame.height as f32, frame.time, 0.0],
-		[look.aurora_band, look.aurora_rise, look.aurora_fall, look.aurora_intensity * 0.0],
+		[look.aurora_band, look.aurora_rise, look.aurora_fall, look.aurora_intensity],
 		[look.aurora_hue_span, look.ray_cells, look.ray_fine, look.ray_fine_gain],
 		[look.aurora_low.x, look.aurora_low.y, look.aurora_low.z, 0.0],
 		[look.aurora_high.x, look.aurora_high.y, look.aurora_high.z, 0.0],

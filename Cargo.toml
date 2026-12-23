@@ -4,10 +4,13 @@ version = "0.20260929.1"
 edition = "2024"
 
 [dependencies]
+ash = "0.38"
 glam = "0.30"
 image = { version = "0.25", default-features = false, features = ["png"] }
+openxr = "0.21"
 rayon = "1"
 wgpu = "29.0.4"
+wgpu-hal = "29.0.4"
 
 [profile.release]
 codegen-units = 1

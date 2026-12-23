@@ -15,6 +15,7 @@ use worldspace::looks;
 use worldspace::mips;
 use worldspace::render;
 use worldspace::sky::Look;
+use worldspace::xr;
 
 const DEFAULT_SIZE: u32 = 1280;
 
@@ -23,6 +24,8 @@ struct Options {
 	out: PathBuf,
 	look: Look,
 	gpu: Option<f32>,
+	xr: bool,
+	seconds: Option<f32>,
 }
 
 fn main() -> ExitCode {
@@ -40,6 +43,9 @@ fn main() -> ExitCode {
 	if let Err(error) = std::fs::create_dir_all(&options.out) {
 		eprintln!("{}: {error}", options.out.display());
 		return ExitCode::FAILURE;
+	}
+	if options.xr {
+		return xr_frame(&options);
 	}
 	if let Some(time) = options.gpu {
 		return gpu_frame(&options, time);
@@ -82,16 +88,38 @@ fn bake(options: &Options) -> ExitCode {
 	ExitCode::SUCCESS
 }
 
+fn read_cubemap(options: &Options) -> Result<mips::Cubemap, String> {
+	let asset = options.out.join("sky.bin");
+	std::fs::read(&asset)
+		.map_err(|error| format!("{}: {error} (bake it first)", asset.display()))
+		.and_then(|bytes| {
+			mips::read(&bytes).map_err(|error| format!("{}: {error} (bake it again)", asset.display()))
+		})
+}
+
+fn xr_frame(options: &Options) -> ExitCode {
+	let cubemap = match read_cubemap(options) {
+		Ok(cubemap) => cubemap,
+		Err(message) => {
+			eprintln!("{message}");
+			return ExitCode::FAILURE;
+		}
+	};
+	match xr::run(&cubemap, &options.look, options.seconds) {
+		Ok(()) => ExitCode::SUCCESS,
+		Err(error) => {
+			eprintln!("xr: {error}");
+			ExitCode::FAILURE
+		}
+	}
+}
+
 fn gpu_frame(options: &Options, time: f32) -> ExitCode {
 	let size = options.size;
-	let asset = options.out.join("sky.bin");
-	let cubemap = match std::fs::read(&asset)
-		.map_err(|error| error.to_string())
-		.and_then(|bytes| mips::read(&bytes).map_err(|error| error.to_string()))
-	{
+	let cubemap = match read_cubemap(options) {
 		Ok(cubemap) => cubemap,
-		Err(error) => {
-			eprintln!("{}: {error} (bake it first, without --gpu)", asset.display());
+		Err(message) => {
+			eprintln!("{message}");
 			return ExitCode::FAILURE;
 		}
 	};
@@ -127,7 +155,7 @@ fn usage() -> String {
 		.join("\n                    ");
 	format!(
 		"usage: worldspace [--size N] [--out DIR] [--look NAME] [--set name=value]...
-                  [--gpu [--time SECONDS]]
+                  [--gpu [--time SECONDS]] [--xr [--seconds SECONDS]]
 
   --size  cube face edge in pixels (default {DEFAULT_SIZE}, the original's kSkySize)
   --out   where the files go, and where --gpu reads sky.bin (default ./out)
@@ -136,14 +164,22 @@ fn usage() -> String {
           colour settings take three numbers: horizon=0.01,0.02,0.03
           settings: {settings}
   --gpu   draw one equirect frame on the GPU from sky.bin, to gpu.png
-  --time  seconds of aurora drift for --gpu (default 0), implies --gpu",
+  --time  seconds of aurora drift for --gpu (default 0), implies --gpu
+  --xr    stand in the worldspace in the headset, over OpenXR
+  --seconds  stop --xr after this many seconds (default: until the runtime ends it)",
 		looks::PRESETS.join(", "),
 	)
 }
 
 fn options() -> Result<Option<Options>, String> {
-	let mut options =
-		Options { size: DEFAULT_SIZE, out: PathBuf::from("out"), look: Look::ORIGINAL, gpu: None };
+	let mut options = Options {
+		size: DEFAULT_SIZE,
+		out: PathBuf::from("out"),
+		look: Look::ORIGINAL,
+		gpu: None,
+		xr: false,
+		seconds: None,
+	};
 	let mut args = std::env::args().skip(1);
 	while let Some(arg) = args.next() {
 		match arg.as_str() {
@@ -174,6 +210,17 @@ fn options() -> Result<Option<Options>, String> {
 					.filter(|seconds: &f32| seconds.is_finite())
 					.ok_or_else(|| format!("--time {value}: not seconds"))?;
 				options.gpu = Some(seconds);
+			}
+			"--xr" => options.xr = true,
+			"--seconds" => {
+				let value = args.next().ok_or("--seconds needs seconds")?;
+				options.seconds = Some(
+					value
+						.parse()
+						.ok()
+						.filter(|seconds: &f32| seconds.is_finite() && *seconds >= 0.0)
+						.ok_or_else(|| format!("--seconds {value}: not seconds"))?,
+				);
 			}
 			"--help" | "-h" => return Ok(None),
 			other => return Err(format!("unknown option {other}\n\n{}", usage())),

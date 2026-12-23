@@ -7,6 +7,7 @@ cargo run --release
 cargo run --release -- --size 384 --look alpine --out out/try
 cargo run --release -- --look alpine --set aurora_intensity=0.4 --set far_height=0.4
 cargo run --release -- --gpu --time 3.0   
+cargo run --release -- --xr
 cargo test --release
 ```
 
@@ -15,4 +16,7 @@ or `alpine`. `--set name=value` turns any one number after
 that; colours take `r,g,b`. `--help` lists every setting. `--gpu` draws the
 sky on the GPU (wgpu): it loads `sky.bin`, the cubemap with the aurora off and
 its mip levels, and redraws the aurora per frame from `--time`, to `out/gpu.png`.
-Bake first — `--gpu` reads `out/sky.bin`.
+`--xr` stands you in the sky on the Valve Index through SteamVR's OpenXR
+runtime (found by `XR_RUNTIME_JSON`, the system's active runtime, or SteamVR's
+default), a headset view per eye, until the runtime ends the session. Bake
+first — both `--gpu` and `--xr` read `out/sky.bin`.
