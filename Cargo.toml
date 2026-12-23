@@ -9,6 +9,10 @@ image = { version = "0.25", default-features = false, features = ["png"] }
 rayon = "1"
 wgpu = "29.0.4"
 
+[profile.release]
+codegen-units = 1
+lto = "thin"
+strip = true
 
 [lib]
 name = "worldspace"
